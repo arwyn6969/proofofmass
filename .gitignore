@@ -9,3 +9,5 @@ node_modules/
 .nft.json
 .flags.json
 .noseed
+.poa-builder.json
+.poa-*.json

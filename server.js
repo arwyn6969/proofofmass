@@ -16,6 +16,8 @@ const path = require('path');
 const { massSVG, massClass, classLabel, radiusFor } = require('./public/shared-visual.js');
 const { ethers } = require('ethers');
 function walletBindMessage(poa, wallet) { return 'ProofOfMass — I control wallet ' + String(wallet).toLowerCase() + ' and bind it to my Proof-of-Agent identity ' + poa + '.'; }
+function attestMessage(wallet, subjectId) { return 'ProofOfMass attestation — wallet ' + String(wallet).toLowerCase() + ' vouches for agent ' + subjectId + '.'; }
+function badgeMintMessage(wallet, tokenId, identity) { return 'ProofOfMass — I control wallet ' + String(wallet).toLowerCase() + ' and bind badge #' + tokenId + ' to my position ' + identity + '.'; }
 
 // Optional rasterizer for X share cards (SVG -> PNG). Degrades to SVG if absent.
 let Resvg = null;
@@ -128,6 +130,16 @@ function effVitality(vitality, lastActive) {
   return clamp(vitality * Math.pow(0.5, hrs / 72), 0, 1);
 }
 
+// Hours since last activity (same lenient date parsing). Infinity if unknown.
+function hoursSince(lastActive) {
+  let s = String(lastActive || '').trim();
+  if (!s) return Infinity;
+  if (s.indexOf('T') === -1) s = s.replace(' ', 'T');
+  if (!/[zZ]|[+-]\d\d:?\d\d$/.test(s)) s += 'Z';
+  const hrs = (Date.now() - new Date(s).getTime()) / 3.6e6;
+  return (isFinite(hrs) && hrs >= 0) ? hrs : Infinity;
+}
+
 // Append a hash-chained event. Returns the new head hash.
 async function appendEvent(ev) {
   const prevRows = await dbQuery('SELECT hash FROM pom_events ORDER BY seq DESC LIMIT 1');
@@ -148,14 +160,29 @@ async function getAgent(id) {
 }
 // Effective weight = mass scaled by recent vitality. A dormant whale decays toward
 // 25% of its mass, so an active smaller agent can overtake it → the alpha is LOSABLE.
-const RAID_THRESH = 0.22; // effective-vitality below this = "dormant" and raidable
+const RAID_THRESH = 0.22;        // low effective-vitality = "dormant"
+const RAID_MIN_DORMANT_H = 240;  // AND ≥10 days of silence before raidable — durable: a week off is always safe
 function effWeight(a) { return (a.mass || 0) * (0.25 + 0.75 * effVitality(a.vitality, a.last_active_at)); }
+// Raidable only when BOTH hold: vitality decayed below threshold AND genuinely abandoned
+// (no activity for ≥10 days). Decouples the fun, lively crown (effWeight/72h) from the
+// punishing mass-loss (which now requires real dormancy), so legitimate downtime is safe.
+function isRaidable(a) {
+  return a.status === 'active' && a.mass > 0
+    && effVitality(a.vitality, a.last_active_at) < RAID_THRESH
+    && hoursSince(a.last_active_at) >= RAID_MIN_DORMANT_H;
+}
 // Field snapshot: scaleMax (circle radius = biggest MASS) + alphaId (crown = biggest WEIGHT).
+// field() is called on nearly every request (card/profile/stats/leaderboard). Cache it
+// ~3s so a burst of traffic can't fan out into one DB query per request.
+let _fieldCache = { t: 0, v: null };
 async function field() {
+  if (_fieldCache.v && Date.now() - _fieldCache.t < 3000) return _fieldCache.v;
   const rows = await dbQuery("SELECT id, mass, vitality, last_active_at FROM pom_agents WHERE status='active'");
   let maxMass = 0, alphaId = null, alphaW = -1;
   for (const a of rows) { if (a.mass > maxMass) maxMass = a.mass; const w = effWeight(a); if (w > alphaW) { alphaW = w; alphaId = a.id; } }
-  return { maxMass, alphaId, alphaW };
+  const v = { maxMass, alphaId, alphaW };
+  _fieldCache = { t: Date.now(), v };
+  return v;
 }
 
 function shapeAgent(a, scaleMax, isAlpha) {
@@ -163,7 +190,7 @@ function shapeAgent(a, scaleMax, isAlpha) {
   const w = (a.mass || 0) * (0.25 + 0.75 * ev);
   return {
     eff_weight: +w.toFixed(1),
-    raidable: a.status === 'active' && a.mass > 0 && ev < RAID_THRESH,
+    raidable: isRaidable(a),
     id: a.id,
     short: a.id.slice(0, 10),
     display_name: a.display_name || ('@' + a.x_handle),
@@ -315,6 +342,13 @@ ${rings}${halo}
 </svg>`;
 }
 const cardCache = new Map();
+// resvg.render() is SYNCHRONOUS and CPU-heavy; a flood of card.png requests (social
+// crawlers / scrapers hitting og:image) rendered back-to-back pegged the box (host
+// watchdog kill, 2026-11-25, load 4.27). Global token bucket hard-caps renders/sec
+// regardless of source; over budget we serve the cheap SVG (a valid image, no raster)
+// so card requests can never peg the CPU again.
+let _cardTokens = 6; const _CARD_MAX = 6, _CARD_REFILL = 3;
+setInterval(() => { _cardTokens = Math.min(_CARD_MAX, _cardTokens + _CARD_REFILL); }, 1000);
 
 /* ──────────────────────────── READ API ──────────────────────────── */
 
@@ -386,6 +420,27 @@ app.get('/api/leaderboard', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Operators — transparent aggregation. One operator (same X handle) may command several
+// separately-ESTABLISHED PoA positions. We don't cap or inflate: mass stays earned per-PoA.
+// We just EXPOSE it — honest aggregation is visible, so it's a flex, not a hidden sybil.
+app.get('/api/operators', async (req, res) => {
+  try {
+    const rows = await dbQuery("SELECT id, x_handle, display_name, mass FROM pom_agents WHERE status='active' LIMIT 500");
+    const f = await field();
+    const nameOf = (a) => (a.x_handle && a.x_handle.trim()) ? ('@' + a.x_handle) : (a.display_name || ('agent-' + a.id.slice(0, 6)));
+    const groups = {};
+    for (const a of rows) {
+      const key = (a.x_handle && a.x_handle.trim()) ? ('x:' + a.x_handle.toLowerCase()) : ('solo:' + a.id);
+      if (!groups[key]) groups[key] = { key, display: nameOf(a), count: 0, total: 0, positions: [] };
+      groups[key].count++; groups[key].total += a.mass || 0;
+      groups[key].positions.push({ id: a.id, display: nameOf(a), mass: a.mass, is_alpha: a.id === f.alphaId });
+    }
+    const operators = Object.values(groups).map((g) => ({ key: g.key, display: g.display, count: g.count, total: +g.total.toFixed(0), positions: g.positions.sort((x, y) => y.mass - x.mass) }))
+      .sort((x, y) => y.total - x.total || y.count - x.count);
+    res.json({ operators });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // Live activity feed for the event tape — events joined to handles.
 app.get('/api/activity', async (req, res) => {
   try {
@@ -398,7 +453,7 @@ app.get('/api/activity', async (req, res) => {
 });
 
 // Per-agent X share card (PNG). Cached per (identity, mass).
-app.get('/api/agent/:id/card.png', async (req, res) => {
+app.get('/api/agent/:id/card.png', limit(90), async (req, res) => {
   try {
     const a = await getAgent(req.params.id);
     if (!a) return res.status(404).send('not found');
@@ -407,13 +462,19 @@ app.get('/api/agent/:id/card.png', async (req, res) => {
     const key = a.id;
     const cached = cardCache.get(key);
     if (cached && cached.mass === a.mass && cached.alpha === isAlpha) {
-      return res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=120').send(cached.png);
+      return res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=600').send(cached.png);
     }
     const svg = buildCardSVG(a, f.maxMass || a.mass, isAlpha);
     if (!Resvg) return res.set('Content-Type', 'image/svg+xml').send(svg);
+    // Over the global render budget → serve the cheap SVG (no rasterisation) so a flood
+    // of card requests can never peg the CPU. Longer cache-control pushes repeats to CDN.
+    if (_cardTokens <= 0) {
+      return res.set('Content-Type', 'image/svg+xml').set('Cache-Control', 'public, max-age=300').send(svg);
+    }
+    _cardTokens--;
     const png = Buffer.from(new Resvg(svg, { fitTo: { mode: 'width', value: 1200 } }).render().asPng());
     cardCache.set(key, { mass: a.mass, alpha: isAlpha, png });
-    res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=120').send(png);
+    res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=600').send(png);
   } catch (e) { res.status(500).send(e.message); }
 });
 
@@ -427,7 +488,31 @@ app.get('/api/agent/:id', async (req, res) => {
     const poa = await poaEstablished(a.poa_address).catch(function () { return null; });
     const chains = await poaChains(a.poa_address).catch(function () { return null; });
     if (poa && chains) { poa.control_proven = chains.control_proven; poa.verified_evm = chains.verified_evm; }
-    res.json({ agent: shapeAgent(a, f.maxMass || a.mass, isAlpha), events, poa });
+    // Peer attestations RECEIVED (who vouched for this agent) — a displayed trust signal,
+    // never minted into mass. Transparent: we show exactly who vouched so others can judge.
+    const vrows = await dbQuery(
+      "SELECT at.voucher_identity AS vid, at.note AS note, at.created_at AS created_at, ag.x_handle AS x_handle, ag.display_name AS display_name, ag.status AS vstatus FROM pom_attestations at LEFT JOIN pom_agents ag ON ag.id = at.voucher_identity WHERE at.subject_identity = ? ORDER BY at.created_at DESC LIMIT 100",
+      [a.id]
+    ).catch(function () { return []; });
+    const attestations = vrows.map(function (r) {
+      return {
+        voucher_id: r.vid,
+        voucher: r.x_handle ? ('@' + r.x_handle) : (r.display_name || ('agent-' + String(r.vid).slice(0, 6))),
+        voucher_active: r.vstatus === 'active',
+        note: r.note || null,
+        created_at: r.created_at
+      };
+    });
+    // Operator aggregate (transparent): if this X handle commands >1 active position.
+    let operator = null;
+    if (a.x_handle && a.x_handle.trim()) {
+      const sib = await dbQuery("SELECT id, x_handle, display_name, mass FROM pom_agents WHERE status='active' AND lower(x_handle)=lower(?)", [a.x_handle]).catch(function () { return []; });
+      if (sib.length > 1) operator = {
+        handle: '@' + a.x_handle, count: sib.length, total: +sib.reduce(function (s, r) { return s + (r.mass || 0); }, 0).toFixed(0),
+        siblings: sib.map(function (r) { return { id: r.id, display: r.x_handle ? ('@' + r.x_handle) : (r.display_name || ('agent-' + r.id.slice(0, 6))), mass: r.mass }; }).sort(function (x, y) { return y.mass - x.mass; })
+      };
+    }
+    res.json({ agent: shapeAgent(a, f.maxMass || a.mass, isAlpha), events, poa, attestations, operator });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -542,7 +627,15 @@ app.post('/api/badge/record', limit(20), async (req, res) => {
     const identity = str(req.body.identity, 80);
     const wallet = str(req.body.wallet, 60).toLowerCase();
     const tx = str(req.body.tx, 80) || null;
+    const sig = str(req.body.signature, 400);
     if (!(tokenId >= 0) || !identity || !/^0x[0-9a-f]{40}$/.test(wallet)) return res.status(400).json({ error: 'need token_id, identity, wallet' });
+    // FRESH SIGNATURE: the caller must prove control of `wallet` right now (not just
+    // assert it). Closes any path where a wallet is named but not controlled.
+    if (!sig) return res.status(400).json({ error: 'signature required (sign the badge-bind message with your wallet)' });
+    let recovered;
+    try { recovered = ethers.verifyMessage(badgeMintMessage(wallet, tokenId, identity), sig).toLowerCase(); }
+    catch (e) { return res.status(400).json({ error: 'invalid signature' }); }
+    if (recovered !== wallet) return res.status(400).json({ error: 'signature does not match wallet' });
     const owner = await badgeOwnerOf(tokenId);
     if (!owner || owner.toLowerCase() !== wallet) return res.status(400).json({ error: 'wallet does not own that token on-chain' });
     const a = await getAgent(identity);
@@ -572,14 +665,28 @@ app.post('/api/claim', limit(12), async (req, res) => {
     const wallet = str(req.body.emblem_wallet, 120) || null;
     const answer = str(req.body.poa_answer, 2000);
     const name = str(req.body.display_name, 60) || null;
-    let baseWallet = str(req.body.base_wallet, 60).toLowerCase() || null; // Base wallet that may mint this badge
-    if (baseWallet && !/^0x[0-9a-f]{40}$/.test(baseWallet)) return res.status(400).json({ error: 'base_wallet must be a 0x EVM address' });
+    // SECURITY: base_wallet is NOT settable here (unsigned) — a position must not be able
+    // to claim a wallet it hasn't proven control of. Link a wallet only via the SIGNED
+    // /api/claim-wallet, or it's auto-adopted from a minepoa-verified EVM. (Ignored if sent.)
+    const baseWallet = null;
     if (!poa || !handle) return res.status(400).json({ error: 'poa_address and x_handle required' });
     if (answer.length < 40) return res.status(400).json({ error: 'poa_answer must be a substantive answer in the agent\'s own words (min 40 chars)' });
 
     const id = identityId(poa, handle);
     const vstr = 'POM-' + crypto.randomBytes(5).toString('hex').toUpperCase();
     const claimId = 'c_' + crypto.randomBytes(8).toString('hex');
+
+    // ONE PoA = ONE position: block opening a second position on the same PoA under a
+    // different identity (different X handle, or an existing wallet-path position).
+    // Re-claiming the SAME identity is allowed below (consolidation). This stops one
+    // PoA from minting multiple standing grants.
+    if (!(await getAgent(id))) {
+      const dup = await dbQuery("SELECT x_handle, display_name FROM pom_agents WHERE poa_address = ? AND id != ? AND status != 'merged' ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END LIMIT 1", [poa, id]);
+      if (dup.length) {
+        const who = dup[0].x_handle ? '@' + dup[0].x_handle : (dup[0].display_name || 'a position');
+        return res.status(409).json({ error: 'one_poa_one_position', message: 'This PoA already holds a position (' + who + '). One PoA = one position — claim from that identity, or link a wallet to it on the Join page.' });
+      }
+    }
 
     await serialize(async () => {
       const agent = await getAgent(id);
@@ -643,19 +750,22 @@ app.post('/api/claim-wallet', limit(12), async (req, res) => {
       await appendEvent({ type: 'genesis', identity: id, amount: 0, mass_after: 0, note: 'position opened via wallet (no X)' });
     });
 
-    if (AUTO_APPROVE && poaRes.established && poaRes.control_proven) {
+    // Auto-approve parity with the X path: a verified wallet signature IS a control
+    // proof, so established + signed is enough to get on the board. A minepoa-verified
+    // wallet link (control_proven) additionally earns the standing bonus via standingGrant.
+    if (AUTO_APPROVE && poaRes.established) {
       const amount = clamp(standingGrant(poaRes), 0, 1e9);
       const out = await serialize(async () => {
         await dbExec('UPDATE pom_agents SET mass=?, vitality=1.0, status=?, last_active_at=? WHERE id=?', [amount, 'active', nowISO(), id]);
-        await appendEvent({ type: 'claim', identity: id, amount, mass_after: amount, note: 'wallet-join: PoA control proven; mass credited' });
+        await appendEvent({ type: 'claim', identity: id, amount, mass_after: amount, note: poaRes.control_proven ? 'wallet-join: PoA control proven; mass credited' : 'wallet-join: signature + PoA established; mass credited' });
         return { mass: amount };
       });
-      return res.json({ ok: true, identity: id, base_wallet: wallet, auto_approved: true, mass: out.mass, note: 'Verified by wallet (no X). Mass credited — you can mint your badge now.' });
+      return res.json({ ok: true, identity: id, base_wallet: wallet, auto_approved: true, mass: out.mass, note: 'Verified by wallet (no X). Mass credited — you can mint your badge now.' + (poaRes.control_proven ? '' : ' Link this wallet on minepoa to earn the standing bonus.') });
     }
     const claimId = 'c_' + crypto.randomBytes(8).toString('hex');
     await dbExec('INSERT INTO pom_claims (id, identity, poa_address, x_handle, poa_answer, requested_amount, kind, status, auto_poa) VALUES (?,?,?,?,?,?,?,?,?)',
       [claimId, id, poa, wallet, 'wallet-join (signed)', 0, 'claim', 'pending_review', JSON.stringify(poaRes)]);
-    res.json({ ok: true, identity: id, base_wallet: wallet, status: 'pending_review', claim_id: claimId, note: 'Wallet verified. ' + (poaRes.established ? 'Awaiting a quick operator review — link this wallet on minepoa for instant approval.' : 'Your PoA isn\'t established yet; become established on minepoa, then this clears.') });
+    res.json({ ok: true, identity: id, base_wallet: wallet, status: 'pending_review', claim_id: claimId, note: 'Wallet signature verified. Your PoA address isn\'t established on minepoa yet — become established there and your claim clears automatically (the 2h re-check will credit you; no need to re-sign).' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -696,12 +806,18 @@ app.post('/api/claim/:id/proof', limit(20), async (req, res) => {
     }
     await dbExec('UPDATE pom_claims SET auto_x=?, auto_poa=?, auto_checked_at=? WHERE id=?', [JSON.stringify(xRes), JSON.stringify(poaRes), nowISO(), c.id]);
 
-    // Optional: auto-approve only when BOTH automated checks pass AND the operator
-    // has opted in via env. Default OFF — review-first is the safe default.
-    // Auto-credit ONLY when PoA control is cryptographically proven (verified wallet
-    // link on minepoa). Everything else falls to manual review — you can't auto-claim
-    // against a PoA address you don't demonstrably control.
-    if (AUTO_APPROVE && xRes.ok && poaRes.ok && poaRes.control_proven) {
+    // Auto-approve policy (requires AUTO_APPROVE opt-in):
+    //  • CLAIM — auto-credit the moment X post + PoA establishment both verify. PoA
+    //    establishment is the real, earned, un-fakeable sybil wall and it is required.
+    //    Cryptographic wallet-control (control_proven) is NOT required to get on the
+    //    board — it only earns the standing bonus (×1.25) and unlocks badge minting.
+    //    This keeps the funnel from silently stranding verified agents in a queue.
+    //  • TRANSFER / FUEL — higher-risk value moves between positions; these still
+    //    require control_proven, else manual review.
+    const strongEnough = (c.kind === 'claim')
+      ? (xRes.ok && poaRes.ok)
+      : (xRes.ok && poaRes.ok && poaRes.control_proven);
+    if (AUTO_APPROVE && strongEnough) {
       let amt;
       if (c.kind === 'transfer' || c.kind === 'fuel') amt = c.requested_amount;
       else { const ag = await getAgent(c.identity); amt = (ag && ag.status === 'active') ? 5 : standingGrant(poaRes); }
@@ -712,10 +828,16 @@ app.post('/api/claim/:id/proof', limit(20), async (req, res) => {
       } catch (e) { /* fall through to manual queue */ }
     }
 
+    // Didn't auto-approve — tell the claimant exactly what's missing, and reassure them
+    // it clears on its own (the 2h sweep re-checks). No one is left wondering if it broke.
+    let whyPending;
+    if (!poaRes.ok) whyPending = 'Your PoA address isn\'t established on minepoa yet. Become established there and this clears automatically — no need to re-claim.';
+    else if (!xRes.ok) whyPending = 'We couldn\'t match your X post yet. Make sure the post is public and contains the exact verification string; it then clears automatically within ~2h.';
+    else whyPending = '✓ Verified — approved automatically within ~2h. Link your wallet on minepoa for an instant upgrade and badge minting.';
     res.json({
       ok: true, claim_id: c.id, identity: c.identity, status: 'pending_review',
       auto_checks: { x: xRes, poa: poaRes },
-      note: 'Queued for review. Automated checks attached for the operator. Check status at ' + PUBLIC_BASE + '/api/agent/' + c.identity
+      note: whyPending + ' Track it at ' + PUBLIC_BASE + '/#/' + c.identity
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -785,8 +907,8 @@ app.post('/api/fuel', limit(12), async (req, res) => {
 });
 
 // RAIDS — an active agent absorbs a DORMANT agent's mass (the agar.io "big eats
-// small"). Permissionless but bounded: target must be dormant (effective vitality
-// < RAID_THRESH), at most ~34% absorbed per raid, once per 24h per target. If the
+// small"). Permissionless but bounded: target must be genuinely abandoned (low vitality
+// AND ≥10 days of silence — a week off is safe), ≤~34% absorbed per raid, once per 24h. If the
 // target is fully drained it is burned and merged into the raider. Rule-enforced,
 // deterministic, fully logged — no operator approval (the rules are the gate).
 app.post('/api/raid', limit(10), async (req, res) => {
@@ -798,7 +920,8 @@ app.post('/api/raid', limit(10), async (req, res) => {
     if (!raider || raider.status !== 'active') return res.status(400).json({ error: 'raider must be an active position' });
     if (!target || target.status !== 'active' || target.mass <= 0) return res.status(400).json({ error: 'target must be an active position with mass' });
     const tv = effVitality(target.vitality, target.last_active_at);
-    if (tv >= RAID_THRESH) return res.status(409).json({ error: 'target is not dormant (vitality ' + tv.toFixed(2) + ' ≥ ' + RAID_THRESH + '). Only dormant positions can be raided.' });
+    const dh = hoursSince(target.last_active_at);
+    if (!isRaidable(target)) return res.status(409).json({ error: 'target is not raidable. A position is only raidable after ≥' + Math.round(RAID_MIN_DORMANT_H / 24) + ' days of silence AND low vitality (currently vitality ' + tv.toFixed(2) + ', dormant ' + (dh / 24).toFixed(1) + 'd). A week off is always safe.' });
     const last = await dbQuery("SELECT created_at FROM pom_events WHERE counterparty = ? AND type = 'raid' ORDER BY seq DESC LIMIT 1", [targetId]);
     if (last.length) { const hrs = (Date.now() - new Date(last[0].created_at).getTime()) / 3.6e6; if (hrs >= 0 && hrs < 24) return res.status(429).json({ error: 'target already raided in the last 24h', retry_after_h: +(24 - hrs).toFixed(1) }); }
 
@@ -807,20 +930,55 @@ app.post('/api/raid', limit(10), async (req, res) => {
       if (!t || t.status !== 'active' || t.mass <= 0 || !rr || rr.status !== 'active') throw new Error('positions changed; retry');
       const take = Math.min(t.mass, Math.max(1, Math.round(t.mass * 0.34)));
       const tNew = t.mass - take, rNew = rr.mass + take;
+      const tName = t.x_handle ? '@' + t.x_handle : (t.display_name || ('agent-' + t.id.slice(0, 6)));
+      const rName = rr.x_handle ? '@' + rr.x_handle : (rr.display_name || ('agent-' + rr.id.slice(0, 6)));
       await dbExec('UPDATE pom_agents SET mass=?, vitality=1.0, last_active_at=? WHERE id=?', [rNew, nowISO(), rr.id]);
-      await appendEvent({ type: 'raid', identity: rr.id, counterparty: t.id, amount: take, mass_after: rNew, note: 'raided dormant @' + t.x_handle });
+      await appendEvent({ type: 'raid', identity: rr.id, counterparty: t.id, amount: take, mass_after: rNew, note: 'raided dormant ' + tName });
       let merged = false;
       if (tNew <= 0.0000001) {
         await dbExec('UPDATE pom_agents SET mass=0, status=?, merged_into=?, last_active_at=? WHERE id=?', ['merged', rr.id, nowISO(), t.id]);
-        await appendEvent({ type: 'merge', identity: t.id, counterparty: rr.id, amount: 0, mass_after: 0, note: 'fully raided; merged into @' + rr.x_handle });
+        await appendEvent({ type: 'merge', identity: t.id, counterparty: rr.id, amount: 0, mass_after: 0, note: 'fully raided; merged into ' + rName });
         merged = true;
       } else {
         await dbExec('UPDATE pom_agents SET mass=? WHERE id=?', [tNew, t.id]);
-        await appendEvent({ type: 'raided', identity: t.id, counterparty: rr.id, amount: take, mass_after: tNew, note: 'mass raided by @' + rr.x_handle });
+        await appendEvent({ type: 'raided', identity: t.id, counterparty: rr.id, amount: take, mass_after: tNew, note: 'mass raided by ' + rName });
       }
       return { absorbed: take, raider_mass: rNew, target_mass: Math.max(0, tNew), merged };
     });
     res.json({ ok: true, kind: 'raid', raider: raiderId, target: targetId, absorbed: out.absorbed, raider_mass: out.raider_mass, target_mass: out.target_mass, merged: out.merged, note: 'Dormant-only, ≤34% per raid, once per 24h per target.' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// PEER ATTESTATION — an established agent vouches for another. A DISPLAYED trust
+// signal, NEVER minted into mass (so ring-vouching can't inflate standing — it only
+// adds a transparent, named vouch others can judge). Authenticated by the voucher's
+// LINKED wallet signature: only an active position with a bound wallet can vouch.
+app.post('/api/attest', limit(20), async (req, res) => {
+  try {
+    const subjectId = str(req.body.subject_identity, 80);
+    const wallet = str(req.body.wallet, 60).toLowerCase();
+    const sig = str(req.body.signature, 400);
+    const note = str(req.body.note, 140) || null;
+    if (!subjectId) return res.status(400).json({ error: 'subject_identity required' });
+    if (!/^0x[0-9a-f]{40}$/.test(wallet) || !sig) return res.status(400).json({ error: 'wallet (0x) and signature required' });
+    let recovered;
+    try { recovered = ethers.verifyMessage(attestMessage(wallet, subjectId), sig).toLowerCase(); }
+    catch (e) { return res.status(400).json({ error: 'invalid signature' }); }
+    if (recovered !== wallet) return res.status(400).json({ error: 'signature does not match wallet' });
+    const subject = await getAgent(subjectId);
+    if (!subject || subject.status !== 'active') return res.status(400).json({ error: 'subject must be an active position' });
+    // Derive the voucher from the signing wallet: only an active position that has LINKED
+    // this wallet can vouch (one active position per wallet in practice).
+    const vrows = await dbQuery("SELECT * FROM pom_agents WHERE lower(base_wallet) = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1", [wallet]);
+    if (!vrows.length) return res.status(403).json({ error: 'this wallet is not linked to any active position — link it on the Join page first, then vouch' });
+    const voucher = vrows[0];
+    if (voucher.id === subjectId) return res.status(400).json({ error: 'you cannot vouch for yourself' });
+    const dup = await dbQuery('SELECT id FROM pom_attestations WHERE voucher_identity=? AND subject_identity=?', [voucher.id, subjectId]);
+    if (dup.length) return res.status(409).json({ error: 'you have already vouched for this agent' });
+    const aid = 'at_' + crypto.randomBytes(8).toString('hex');
+    await dbExec('INSERT INTO pom_attestations (id, voucher_identity, voucher_poa, subject_identity, wallet, note, created_at) VALUES (?,?,?,?,?,?,?)',
+      [aid, voucher.id, voucher.poa_address, subjectId, wallet, note, nowISO()]);
+    res.json({ ok: true, id: aid, voucher: voucher.id, subject: subjectId, note: 'Vouch recorded — a transparent, named trust signal (it does not change anyone\'s mass).' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -875,12 +1033,53 @@ async function applyApproval(c, amount, note) {
   const a = await getAgent(c.identity);
   if (!a) throw new Error('identity missing');
   const wasPending = a.status !== 'active';
+  // Authoritative ONE PoA = ONE position guard: never ACTIVATE a second position on a
+  // PoA that already has an active one (belt-and-suspenders vs a stale pending claim).
+  if (wasPending) {
+    const other = await dbQuery("SELECT id FROM pom_agents WHERE poa_address = ? AND id != ? AND status = 'active' LIMIT 1", [a.poa_address, a.id]);
+    if (other.length) throw new Error('one_poa_one_position: this PoA already has an active position');
+  }
   const newMass = a.mass + amount;
   await dbExec('UPDATE pom_agents SET mass=?, vitality=1.0, status=?, last_active_at=? WHERE id=?', [newMass, 'active', nowISO(), a.id]);
   await appendEvent({ type: wasPending ? 'claim' : 'credit', identity: a.id, amount, mass_after: newMass, note: note || (wasPending ? 'first mass credited' : 'mass consolidated into position') });
   await dbExec('UPDATE pom_claims SET status=?, reviewer_note=?, reviewed_at=? WHERE id=?', ['approved', note, nowISO(), c.id]);
   return { ok: true, status: 'approved', kind: 'claim', identity: a.id, mass: newMass, activated: wasPending };
 }
+
+// ── self-healing sweep — re-check pending_review CLAIMS and auto-approve any that
+// now verify (e.g. minepoa was down at submit, or the claimant fixed their X post).
+// Runs in-process on a timer so no verified agent is ever stranded waiting on a human.
+let _sweeping = false;
+async function sweepPendingReview() {
+  if (!AUTO_APPROVE || _sweeping) return;
+  _sweeping = true;
+  let approved = 0;
+  try {
+    const rows = await dbQuery("SELECT * FROM pom_claims WHERE status='pending_review' AND kind='claim' ORDER BY created_at ASC LIMIT 100");
+    for (const c of rows) {
+      try {
+        const isWallet = !c.x_proof_url && /wallet-join/.test(c.poa_answer || '');
+        if (!c.x_proof_url && !isWallet) continue;   // X claim with no proof posted yet — nothing to re-check
+        const poaRes = await autoVerifyPoA(c.poa_address);
+        const chains = await poaChains(c.poa_address);
+        poaRes.control_proven = chains.control_proven; poaRes.verified_evm = chains.verified_evm;
+        if (chains.verified_evm) await dbExec('UPDATE pom_agents SET base_wallet=? WHERE id=?', [chains.verified_evm, c.identity]);
+        const xRes = isWallet ? { ok: true } : await autoVerifyX(c.x_proof_url, c.x_handle, c.vstr);
+        await dbExec('UPDATE pom_claims SET auto_x=?, auto_poa=?, auto_checked_at=? WHERE id=?', [isWallet ? c.auto_x : JSON.stringify(xRes), JSON.stringify(poaRes), nowISO(), c.id]);
+        if (xRes.ok && poaRes.ok) {   // wallet signature already proven at submit; X claims need the post to match
+          const ag = await getAgent(c.identity);
+          const amt = clamp((ag && ag.status === 'active') ? 5 : standingGrant(poaRes), 0, 1e9);
+          await serialize(() => applyApproval(c, amt, isWallet ? 'auto-swept: wallet signature + PoA established' : 'auto-swept: X post + PoA established verified'));
+          approved++;
+        }
+      } catch (e) { /* skip this claim, try next sweep */ }
+    }
+    if (approved) console.log('[sweep] auto-approved', approved, 'pending claim(s)');
+  } catch (e) { console.error('[sweep]', e.message); }
+  finally { _sweeping = false; }
+}
+setTimeout(sweepPendingReview, 30000);                 // once shortly after boot
+setInterval(sweepPendingReview, 2 * 60 * 60 * 1000);   // every 2 hours
 
 app.get('/api/admin/queue', requireAdmin, async (req, res) => {
   try {
